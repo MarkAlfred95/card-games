@@ -65,6 +65,7 @@ export function createInitialState(humanStack: number): HandState {
     sessionProfit: 0,
     newCommunityCardIndices: [],
     lastAction: null,
+    actedSeats: [],
     streetActionCount: 0,
     activePlayerCountAtStreetStart: 0,
   }
@@ -90,6 +91,41 @@ function livePlayers(players: PokerPlayer[]): PokerPlayer[] {
   return players.filter((p) => p.status === 'active' || p.status === 'allIn')
 }
 
+// The street's betting is over when nobody is left who could still act: every
+// active (not folded / all-in) seat has acted since the last bet and matched
+// it. With one active seat left facing only all-in players there is nobody to
+// bet against, so the street ends as soon as that seat has matched.
+function isStreetComplete(
+  players: PokerPlayer[],
+  currentBet: number,
+  acted: SeatIndex[],
+): boolean {
+  if (livePlayers(players).length <= 1) return true
+  const active = activePlayers(players)
+  if (active.length === 0) return true
+  if (active.length === 1) return active[0].currentBet >= currentBet
+  return active.every(
+    (p) => acted.includes(p.seatIndex) && p.currentBet === currentBet,
+  )
+}
+
+// Next seat clockwise from `from` that still owes an action this street, or
+// null when the street is complete.
+function nextToAct(
+  players: PokerPlayer[],
+  from: SeatIndex,
+  currentBet: number,
+  acted: SeatIndex[],
+): SeatIndex | null {
+  if (isStreetComplete(players, currentBet, acted)) return null
+  for (let i = 1; i <= 5; i++) {
+    const p = players[(from + i) % 5]
+    if (p.status !== 'active') continue
+    if (!acted.includes(p.seatIndex) || p.currentBet < currentBet) return p.seatIndex
+  }
+  return null
+}
+
 export function totalPot(pots: Pot[]): number {
   return pots.reduce((s, p) => s + p.amount, 0)
 }
@@ -102,23 +138,41 @@ function buildPots(players: PokerPlayer[]): Pot[] {
 
   if (contributors.length === 0) return []
 
-  const levels = [...new Set(contributors.map((c) => c.totalBetThisHand))].sort(
-    (a, b) => a - b,
-  )
+  // Pots are only cut at the levels where a still-contesting player went all
+  // in, plus the top contribution. Chips from folded players are dead money
+  // in whichever layer they reach — they must not create a pot of their own.
+  const contenders = contributors.filter((p) => p.status !== 'folded')
+  const top = Math.max(...contributors.map((c) => c.totalBetThisHand))
+  const caps = [
+    ...new Set(
+      contenders
+        .filter((p) => p.status === 'allIn')
+        .map((p) => p.totalBetThisHand),
+    ),
+  ].sort((a, b) => a - b)
+  if (caps.length === 0 || caps[caps.length - 1] < top) caps.push(top)
 
   const pots: Pot[] = []
   let prevLevel = 0
 
-  for (const level of levels) {
-    const layerSize = level - prevLevel
-    const eligible = contributors.filter((c) => c.totalBetThisHand >= level)
-    if (eligible.length > 0 && layerSize > 0) {
-      pots.push({
-        amount: layerSize * eligible.length,
-        eligibleSeats: eligible.map((c) => c.seatIndex),
-      })
+  for (const cap of caps) {
+    const amount = contributors.reduce(
+      (sum, c) =>
+        sum + Math.max(0, Math.min(c.totalBetThisHand, cap) - prevLevel),
+      0,
+    )
+    const eligible = contenders.filter((c) => c.totalBetThisHand >= cap)
+    if (amount > 0) {
+      if (eligible.length > 0) {
+        pots.push({ amount, eligibleSeats: eligible.map((c) => c.seatIndex) })
+      } else if (pots.length > 0) {
+        // Only dead money reached this layer: it goes to the pot below.
+        pots[pots.length - 1].amount += amount
+      } else {
+        pots.push({ amount, eligibleSeats: contenders.map((c) => c.seatIndex) })
+      }
     }
-    prevLevel = level
+    prevLevel = cap
   }
 
   return pots
@@ -177,8 +231,9 @@ export function dealHand(state: HandState): HandState {
 
   const pots = buildPots(players)
 
-  // UTG acts first preflop (left of BB)
-  const utg = nextSeat(bbIndex, players) as SeatIndex
+  // UTG acts first preflop (left of BB). Null if the blinds already put
+  // everyone but one player all-in — the board then simply runs out.
+  const utg = nextToAct(players, bbIndex, BB_AMOUNT, [])
 
   return {
     ...state,
@@ -195,6 +250,7 @@ export function dealHand(state: HandState): HandState {
     handNumber: state.handNumber + 1,
     newCommunityCardIndices: [],
     lastAction: null,
+    actedSeats: [],
     streetActionCount: 0,
     activePlayerCountAtStreetStart: activePlayers(players).length,
   }
@@ -227,6 +283,9 @@ export function applyAction(state: HandState, action: PlayerAction): HandState {
   let lastRaiserIndex = state.lastRaiserIndex
   let currentBet = state.currentBet
   let streetActionCount = state.streetActionCount + 1
+  let actedSeats: SeatIndex[] = state.actedSeats.includes(action.seatIndex)
+    ? state.actedSeats
+    : [...state.actedSeats, action.seatIndex]
 
   switch (action.type) {
     case 'fold':
@@ -262,9 +321,12 @@ export function applyAction(state: HandState, action: PlayerAction): HandState {
         totalBetThisHand: actor.totalBetThisHand + paid,
         status: actor.stack - paid === 0 ? 'allIn' : actor.status,
       }
-      currentBet = raiseTotal
-      lastRaiserIndex = action.seatIndex
-      streetActionCount = 1 // reset: everyone needs to act again
+      if (raiseTotal > currentBet) {
+        currentBet = raiseTotal
+        lastRaiserIndex = action.seatIndex
+        streetActionCount = 1 // reset: everyone needs to act again
+        actedSeats = [action.seatIndex]
+      }
       break
     }
 
@@ -282,40 +344,18 @@ export function applyAction(state: HandState, action: PlayerAction): HandState {
         currentBet = newTotal
         lastRaiserIndex = action.seatIndex
         streetActionCount = 1
+        actedSeats = [action.seatIndex]
       }
       break
     }
   }
 
   const pots = buildPots(players)
-  const active = activePlayers(players)
-  const live = livePlayers(players)
 
-  // Determine next acting seat
-  let actingIndex: SeatIndex | null = null
-
-  if (active.length > 0) {
-    const next = nextSeat(action.seatIndex, players)
-
-    // Street is done when:
-    // 1. Only 0 or 1 active player(s) remain, OR
-    // 2. We've gone all the way around since the last raise
-    //    (everyone active has matched or folded)
-    const allActiveMatched = active.every(
-      (p) => p.currentBet === currentBet || p.status === 'allIn',
-    )
-
-    if (active.length === 0 || (allActiveMatched && next === lastRaiserIndex)) {
-      actingIndex = null
-    } else if (allActiveMatched && active.length === 1) {
-      actingIndex = null
-    } else {
-      actingIndex = next
-    }
-  }
-
-  // If only one live player, street is over
-  if (live.length <= 1) actingIndex = null
+  // The old "back around to the last raiser" rule never ended the street when
+  // that raiser was all-in (all-in seats are skipped), and it skipped the big
+  // blind's preflop option. Tracking who has acted handles both.
+  const actingIndex = nextToAct(players, action.seatIndex, currentBet, actedSeats)
 
   return {
     ...state,
@@ -324,6 +364,7 @@ export function applyAction(state: HandState, action: PlayerAction): HandState {
     currentBet,
     actingIndex,
     lastRaiserIndex,
+    actedSeats,
     streetActionCount,
     lastAction: action,
   }
@@ -364,8 +405,11 @@ export function advanceStreet(state: HandState): HandState {
     deck = deck.slice(1)
   }
 
-  // First active player left of dealer acts first post-flop
+  // First active player left of dealer acts first post-flop. With fewer than
+  // two seats still able to bet (everyone else all-in), there is no betting
+  // round: actingIndex stays null and the board runs out street by street.
   const firstActor = firstActiveLeftOfDealer(players, state.dealerIndex)
+  const canBet = activePlayers(players).length >= 2
 
   return {
     ...state,
@@ -375,10 +419,11 @@ export function advanceStreet(state: HandState): HandState {
     deck,
     communityCards,
     currentBet: 0,
-    actingIndex: firstActor,
+    actingIndex: canBet ? firstActor : null,
     lastRaiserIndex: firstActor,
     newCommunityCardIndices: newIndices,
     lastAction: null,
+    actedSeats: [],
     streetActionCount: 0,
     activePlayerCountAtStreetStart: activePlayers(players).length,
   }
@@ -533,6 +578,7 @@ export function prepareNextHand(state: HandState): HandState {
     lastRaiserIndex: null,
     newCommunityCardIndices: [],
     lastAction: null,
+    actedSeats: [],
     streetActionCount: 0,
     activePlayerCountAtStreetStart: 0,
   }

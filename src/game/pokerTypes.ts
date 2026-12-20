@@ -59,6 +59,11 @@ export interface HandState {
   sessionProfit: number
   newCommunityCardIndices: number[]
   lastAction: PlayerAction | null
+  // Seats that have acted voluntarily since the street began or since the last
+  // bet/raise reopened the action. Blinds don't count, so the big blind still
+  // gets its option preflop. The street is over once every active seat is in
+  // here and has matched `currentBet`.
+  actedSeats: SeatIndex[]
   streetActionCount: number
   activePlayerCountAtStreetStart: number
 }

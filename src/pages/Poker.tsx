@@ -1,14 +1,13 @@
-import { useEffect, useState, useCallback } from 'react'
-import { Link } from 'react-router-dom'
-import { motion, AnimatePresence } from 'framer-motion'
-import Card from '../components/Card'
-import { useWallet } from '../wallet'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { motion } from 'framer-motion'
+import { LuArrowRight, LuLogOut } from 'react-icons/lu'
 import { THEMES, THEME_KEYS } from '../themes'
 import type { ThemeKey } from '../themes'
 import { BACKS, BACK_KEYS } from '../cardbacks'
 import type { BackKey } from '../cardbacks'
-import { formatUSD } from '../wallet'
-import type { CSSVars } from '../styleVars'
+import { playSfx } from '../sfx'
+import { useAudioSettings } from '../audioPrefs'
+import { useWallet, formatUSD } from '../wallet'
 import {
   createInitialState,
   dealHand,
@@ -24,946 +23,578 @@ import {
   BB_AMOUNT,
   SB_AMOUNT,
 } from '../game/pokerEngine'
+import { best5from7 } from '../game/pokerEval'
 import { decideBotAction } from '../game/pokerBot'
 import type {
   HandState,
+  PlayerAction,
   PokerPlayer,
   SeatIndex,
   ShowdownResult,
 } from '../game/pokerTypes'
-
-// ── Layout constants ──────────────────────────────────────────────────────
-
-type HumanActionType = 'fold' | 'check' | 'call' | 'raise' | 'allIn'
+import {
+  Header,
+  GameShell,
+  HoldemTable,
+  ActionPanel,
+  RulesMenu,
+} from '../components/game/poker'
+import type { HumanActionType } from '../components/game/poker'
 
 const HUMAN_SEAT: SeatIndex = 0
-const TABLE_W = 860
-const TABLE_H = 500
-const OVAL_CX = 430
-const OVAL_CY = 250
-const OVAL_A = 265
-const OVAL_B = 155
 
-// Angles: 270° = bottom (human). Others clockwise.
-const SEAT_ANGLES = [270, 338, 46, 134, 222]
+const NEXT_STREET: Record<HandState['street'], string> = {
+  preflop: 'flop',
+  flop: 'turn',
+  turn: 'river',
+  river: 'showdown',
+}
 
-function seatPos(idx: number) {
-  const rad = (SEAT_ANGLES[idx] * Math.PI) / 180
-  return {
-    x: OVAL_CX + OVAL_A * Math.cos(rad),
-    y: OVAL_CY - OVAL_B * Math.sin(rad),
+const isLive = (p: PokerPlayer) => p.status === 'active' || p.status === 'allIn'
+
+// How an action reads on the acting seat's nameplate, e.g. "Raise to $200".
+// Worked out against the state *before* the action is applied.
+function describeAction(state: HandState, action: PlayerAction): string {
+  const p = state.players[action.seatIndex]
+  switch (action.type) {
+    case 'fold':
+      return 'Fold'
+    case 'check':
+      return 'Check'
+    case 'call':
+      return `Call ${formatUSD(Math.min(state.currentBet - p.currentBet, p.stack))}`
+    case 'raise': {
+      const to = Math.min(action.amount, p.stack + p.currentBet)
+      return state.currentBet === 0 ? `Bet ${formatUSD(to)}` : `Raise to ${formatUSD(to)}`
+    }
+    case 'allIn':
+      return 'All in'
   }
 }
 
-const SEAT_EMOJIS = ['😎', '🐍', '🍀', '🧊', '🎭']
-
-// ── Shared Picker (same as PusoyTrese) ────────────────────────────────────
-
-function Picker<T extends string>({
-  label,
-  options,
-  value,
-  onChange,
-}: {
-  label: string
-  options: [T, string][]
-  value: T
-  onChange: (v: T) => void
-}) {
-  return (
-    <div className="flex items-center gap-2">
-      <span className="text-sm opacity-60">{label}</span>
-      <div className="flex gap-1 rounded-lg bg-black/20 p-1">
-        {options.map(([k, text]) => (
-          <button
-            key={k}
-            onClick={() => onChange(k)}
-            className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-              value === k ? 'bg-white/90 text-slate-900' : 'text-white/80 hover:bg-white/10'
-            }`}
-          >
-            {text}
-          </button>
-        ))}
-      </div>
-    </div>
-  )
+// Name of a seat's best hand with the current board, e.g. "Two Pair".
+// Pre-flop there's only a pocket pair or nothing to speak of.
+function handNameFor(p: PokerPlayer, board: HandState['communityCards']) {
+  if (p.holeCards.length < 2) return undefined
+  if (board.length < 3)
+    return p.holeCards[0].rank === p.holeCards[1].rank ? 'Pocket Pair' : undefined
+  return best5from7([...p.holeCards, ...board]).eval.name
 }
 
-// ── Header ────────────────────────────────────────────────────────────────
-
-function PokerHeader({
-  theme,
-  setTheme,
-  back,
-  setBack,
-  balance,
-}: {
-  theme: ThemeKey
-  setTheme: (t: ThemeKey) => void
-  back: BackKey
-  setBack: (b: BackKey) => void
-  balance: number
-}) {
-  const themeOptions = THEME_KEYS.map((k) => [k, THEMES[k].label] as [ThemeKey, string])
-  const backOptions = BACK_KEYS.map((k) => [k, BACKS[k].label] as [BackKey, string])
-
-  return (
-    <header className="flex flex-wrap items-center gap-x-6 gap-y-3 px-4 py-3 border-b border-white/10">
-      <div className="mr-auto flex items-center gap-3">
-        <Link
-          to="/"
-          className="rounded-lg bg-black/20 px-3 py-1.5 text-sm font-medium transition hover:bg-black/30"
-        >
-          ← Games
-        </Link>
-        <h1 className="text-lg font-semibold tracking-tight">Texas Hold'em</h1>
-        <span className="text-xs opacity-40">NL ${BB_AMOUNT}</span>
-      </div>
-      <div className="rounded-lg bg-black/25 px-4 py-1.5 text-sm">
-        <span className="opacity-60">Wallet</span>{' '}
-        <b className={`tabular-nums ${balance < 0 ? 'text-red-300' : 'text-emerald-300'}`}>
-          {formatUSD(balance)}
-        </b>
-      </div>
-      <Picker label="Theme" options={themeOptions} value={theme} onChange={setTheme} />
-      <Picker label="Card back" options={backOptions} value={back} onChange={setBack} />
-    </header>
-  )
+// One line per pot, e.g. "You win $450 · Flush" or "Side pot: Viper wins $120".
+function summarize(
+  results: ShowdownResult[],
+  players: PokerPlayer[],
+  showdown: boolean,
+): string[] {
+  return results.map((r, i) => {
+    const names = r.winners.map((s) => (s === HUMAN_SEAT ? 'You' : players[s].name))
+    const verb =
+      r.winners.length > 1 ? 'split' : r.winners[0] === HUMAN_SEAT ? 'win' : 'wins'
+    const pot = results.length > 1 ? (i === 0 ? 'Main pot: ' : 'Side pot: ') : ''
+    const how = showdown ? ` · ${r.winnerHandName}` : ''
+    return `${pot}${names.join(' & ')} ${verb} ${formatUSD(r.amount)}${how}`
+  })
 }
-
-// ── Table felt ────────────────────────────────────────────────────────────
-
-function TableFelt() {
-  return (
-    <div
-      className="absolute rounded-[50%]"
-      style={{
-        left: OVAL_CX - 254,
-        top: OVAL_CY - 142,
-        width: 508,
-        height: 284,
-        background:
-          'radial-gradient(ellipse at 50% 38%, var(--table-felt) 0%, var(--table-felt-2) 100%)',
-        boxShadow:
-          '0 0 0 5px rgba(0,0,0,0.5), 0 0 0 9px rgba(255,255,255,0.15), 0 0 36px 6px rgba(255,255,255,0.06)',
-      }}
-    />
-  )
-}
-
-// ── Table center stack (street + pot + community cards — never overlaps) ──
-
-function TableCenter({
-  street,
-  phase,
-  pots,
-  communityCards,
-  newIndices,
-  back,
-}: {
-  street: HandState['street']
-  phase: HandState['phase']
-  pots: HandState['pots']
-  communityCards: HandState['communityCards']
-  newIndices: number[]
-  back: BackKey
-}) {
-  const streetLabels: Record<string, string> = {
-    preflop: 'Pre-Flop',
-    flop: 'Flop',
-    turn: 'Turn',
-    river: 'River',
-  }
-  const total = totalPot(pots)
-  const showStreet = phase !== 'idle' && phase !== 'busted'
-
-  return (
-    <div
-      className="absolute flex flex-col items-center gap-1.5 pointer-events-none"
-      style={{
-        left: OVAL_CX,
-        top: OVAL_CY,
-        transform: 'translate(-50%, -50%)',
-        zIndex: 4,
-      }}
-    >
-      {/* Street badge */}
-      {showStreet && (
-        <span className="rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-widest border border-white/20 bg-black/30 whitespace-nowrap">
-          {streetLabels[street]}
-        </span>
-      )}
-
-      {/* Pot */}
-      {total > 0 && (
-        <div className="flex flex-col items-center leading-tight">
-          <span className="text-[9px] uppercase tracking-widest opacity-40 font-semibold">pot</span>
-          <motion.span
-            key={total}
-            initial={{ scale: 1.15, opacity: 0 }}
-            animate={{ scale: 1, opacity: 1 }}
-            className="text-base font-black tabular-nums whitespace-nowrap"
-            style={{ textShadow: '0 0 10px currentColor' }}
-          >
-            ${total.toLocaleString()}
-          </motion.span>
-        </div>
-      )}
-
-      {/* Community cards */}
-      <div className="flex gap-1.5 items-center">
-        {[0, 1, 2, 3, 4].map((i) => {
-          const card = communityCards[i]
-          const isNew = newIndices.includes(i)
-          if (!card) {
-            return (
-              <div
-                key={`slot-${i}`}
-                className="rounded-[var(--radius-card)] border border-white/10"
-                style={
-                  {
-                    '--card-w': '2.75rem',
-                    width: 'var(--card-w)',
-                    aspectRatio: '5/7',
-                    background: 'rgba(0,0,0,0.18)',
-                  } as CSSVars
-                }
-              />
-            )
-          }
-          return (
-            <motion.div
-              key={card.id}
-              initial={isNew ? { opacity: 0, rotateY: 90, y: 10 } : false}
-              animate={{ opacity: 1, rotateY: 0, y: 0 }}
-              transition={{ duration: 0.38, ease: 'easeOut' }}
-              style={{ '--card-w': '2.75rem' } as CSSVars}
-            >
-              <Card rank={card.rank} suit={card.suit} back={back} />
-            </motion.div>
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-
-// ── Bet chip ──────────────────────────────────────────────────────────────
-
-function BetChip({ amount, seatIndex }: { amount: number; seatIndex: SeatIndex }) {
-  if (amount === 0) return null
-  const pos = seatPos(seatIndex)
-  const dx = OVAL_CX - pos.x
-  const dy = OVAL_CY - pos.y
-  const dist = Math.sqrt(dx * dx + dy * dy)
-  const chipX = pos.x + (dx / dist) * 52
-  const chipY = pos.y + (dy / dist) * 44
-
-  return (
-    <motion.div
-      initial={{ scale: 0, opacity: 0 }}
-      animate={{ scale: 1, opacity: 1 }}
-      exit={{ scale: 0, opacity: 0 }}
-      className="absolute flex items-center justify-center rounded-full text-[9px] font-black text-white border-2"
-      style={{
-        left: chipX,
-        top: chipY,
-        transform: 'translate(-50%, -50%)',
-        width: 34,
-        height: 34,
-        background: 'radial-gradient(circle at 35% 35%, #78350f, #1c0801)',
-        borderColor: '#fbbf24',
-        boxShadow: '0 0 8px #f59e0b80',
-        zIndex: 5,
-      }}
-    >
-      ${amount >= 1000 ? `${(amount / 1000).toFixed(1)}k` : amount}
-    </motion.div>
-  )
-}
-
-// ── Player seat ───────────────────────────────────────────────────────────
-
-function PlayerSeat({
-  player,
-  actingIndex,
-  phase,
-  back,
-  dealKey,
-}: {
-  player: PokerPlayer
-  actingIndex: SeatIndex | null
-  phase: HandState['phase']
-  back: BackKey
-  dealKey: number
-}) {
-  const pos = seatPos(player.seatIndex)
-  const isHuman = player.seatIndex === HUMAN_SEAT
-  const isActing = actingIndex === player.seatIndex
-  const isFolded = player.status === 'folded'
-  const isWinner = player.status === 'winner'
-  const isAllIn = player.status === 'allIn'
-  const cardW = isHuman ? '2.7rem' : '2.1rem'
-
-  // Reveal bot cards at showdown (if not folded)
-  const showBotCards = phase === 'result' && !isHuman && player.status !== 'folded'
-
-  return (
-    <div
-      className="absolute flex flex-col items-center gap-1"
-      style={{ left: pos.x, top: pos.y, transform: 'translate(-50%, -50%)', zIndex: 6 }}
-    >
-      {/* Bot hole cards — above avatar */}
-      {!isHuman && player.holeCards.length > 0 && (
-        <div
-          className="flex gap-0.5 mb-0.5"
-          style={{ opacity: isFolded ? 0.25 : 1, transition: 'opacity 0.3s' }}
-        >
-          {player.holeCards.map((card, ci) => (
-            <motion.div
-              key={`${dealKey}-${card.id}`}
-              initial={{ opacity: 0, y: -28, rotate: -8 }}
-              animate={{ opacity: 1, y: 0, rotate: 0 }}
-              transition={{ delay: player.seatIndex * 0.06 + ci * 0.05, duration: 0.3, ease: 'easeOut' }}
-              style={{ '--card-w': cardW } as CSSVars}
-            >
-              <Card
-                rank={showBotCards ? card.rank : undefined}
-                suit={showBotCards ? card.suit : undefined}
-                faceDown={!showBotCards}
-                back={back}
-              />
-            </motion.div>
-          ))}
-        </div>
-      )}
-
-      {/* Avatar ring */}
-      <div className="relative">
-        <motion.div
-          animate={{
-            boxShadow: isWinner
-              ? [
-                  '0 0 0 2px #facc15, 0 0 16px #facc1599',
-                  '0 0 0 2px #facc15, 0 0 30px #facc15cc',
-                  '0 0 0 2px #facc15, 0 0 16px #facc1599',
-                ]
-              : isActing
-              ? '0 0 0 2px rgba(255,255,255,0.6), 0 0 14px rgba(255,255,255,0.25)'
-              : '0 0 0 1px rgba(255,255,255,0.15)',
-          }}
-          transition={isWinner ? { duration: 1, repeat: Infinity } : { duration: 0.2 }}
-          className="flex items-center justify-center rounded-full overflow-hidden border border-white/10"
-          style={{
-            width: isHuman ? 58 : 50,
-            height: isHuman ? 58 : 50,
-            background: 'radial-gradient(circle at 35% 35%, rgba(255,255,255,0.1), rgba(0,0,0,0.6))',
-            opacity: isFolded ? 0.35 : 1,
-            transition: 'opacity 0.3s',
-          }}
-        >
-          <span style={{ fontSize: isHuman ? 28 : 22 }}>{SEAT_EMOJIS[player.seatIndex]}</span>
-        </motion.div>
-
-        {/* Position badges (D / SB / BB) */}
-        <div className="absolute -top-1.5 -right-1.5 flex gap-0.5">
-          {player.isDealer && <PosBadge label="D" color="#fbbf24" />}
-          {player.isSB && <PosBadge label="SB" color="#34d399" />}
-          {player.isBB && <PosBadge label="BB" color="#60a5fa" />}
-        </div>
-
-        {/* Status overlay (FOLD / ALL IN / WIN) */}
-        <AnimatePresence>
-          {(isFolded || isAllIn || isWinner) && (
-            <motion.div
-              key={player.status}
-              initial={{ opacity: 0, scale: 0.7 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.7 }}
-              className="absolute inset-0 flex items-center justify-center rounded-full text-[9px] font-black tracking-wider"
-              style={{
-                background: isFolded
-                  ? 'rgba(0,0,0,0.75)'
-                  : isAllIn
-                  ? 'rgba(220,38,38,0.85)'
-                  : 'rgba(161,130,0,0.85)',
-                color: isFolded ? '#71717a' : '#fff',
-              }}
-            >
-              {isFolded ? 'FOLD' : isAllIn ? 'ALL IN' : 'WIN'}
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </div>
-
-      {/* Name + stack */}
-      <div className="flex flex-col items-center" style={{ maxWidth: 72 }}>
-        <span
-          className="text-[11px] font-semibold leading-tight truncate w-full text-center"
-          style={{ opacity: isFolded ? 0.4 : 1 }}
-        >
-          {player.name}
-        </span>
-        <span
-          className="text-[11px] font-black leading-tight tabular-nums"
-          style={{
-            color: player.stack === 0 ? 'rgba(255,255,255,0.3)' : 'var(--ui-text)',
-            opacity: isFolded ? 0.4 : 1,
-          }}
-        >
-          ${player.stack.toLocaleString()}
-        </span>
-      </div>
-
-      {/* Human hole cards — below avatar */}
-      {isHuman && player.holeCards.length > 0 && (
-        <div className="flex gap-1 mt-0.5">
-          {player.holeCards.map((card, ci) => (
-            <motion.div
-              key={`${dealKey}-${card.id}`}
-              initial={{ opacity: 0, y: 24, rotate: ci === 0 ? -6 : 6 }}
-              animate={{ opacity: 1, y: 0, rotate: 0 }}
-              transition={{ delay: ci * 0.08, duration: 0.35, ease: 'easeOut' }}
-              style={{ '--card-w': cardW } as CSSVars}
-            >
-              <Card rank={card.rank} suit={card.suit} back={back} />
-            </motion.div>
-          ))}
-        </div>
-      )}
-
-      {/* Thinking indicator — shown only for active non-human seats */}
-      <AnimatePresence>
-        {isActing && !isHuman && (
-          <motion.div
-            initial={{ opacity: 0, y: -4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            className="flex gap-0.5 items-center"
-          >
-            {[0, 1, 2].map((i) => (
-              <motion.span
-                key={i}
-                className="block rounded-full bg-white/60"
-                style={{ width: 4, height: 4 }}
-                animate={{ opacity: [0.3, 1, 0.3], y: [0, -3, 0] }}
-                transition={{ duration: 0.7, delay: i * 0.15, repeat: Infinity }}
-              />
-            ))}
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  )
-}
-
-function PosBadge({ label, color }: { label: string; color: string }) {
-  return (
-    <span
-      className="rounded-full text-[8px] font-black px-1 py-0 leading-4"
-      style={{ background: color, color: '#000' }}
-    >
-      {label}
-    </span>
-  )
-}
-
-// ── Action panel ──────────────────────────────────────────────────────────
-
-function ActionPanel({
-  state,
-  onAction,
-}: {
-  state: HandState
-  onAction: (type: HumanActionType, amount?: number) => void
-}) {
-  const [raiseMode, setRaiseMode] = useState(false)
-  const [raiseAmt, setRaiseAmt] = useState(0)
-  const player = state.players[HUMAN_SEAT]
-  const callAmt = getCallAmount(state, HUMAN_SEAT)
-  const minRaise = getMinRaise(state, HUMAN_SEAT)
-  const isCheck = canCheck(state, HUMAN_SEAT)
-  const pot = totalPot(state.pots)
-  const maxRaise = player.stack + player.currentBet
-
-  const handleAction = (type: HumanActionType, amount?: number) => {
-    setRaiseMode(false)
-    onAction(type, amount)
-  }
-
-  const BTN = 'rounded-lg px-5 py-2.5 text-sm font-bold uppercase tracking-wider border transition-all duration-150 disabled:opacity-40'
-
-  if (raiseMode) {
-    return (
-      <motion.div
-        initial={{ opacity: 0, y: 8 }}
-        animate={{ opacity: 1, y: 0 }}
-        className="flex flex-col items-center gap-3 w-full max-w-md mx-auto px-4"
-      >
-        <div className="flex items-center gap-3 w-full">
-          <span className="w-20 text-right font-bold tabular-nums text-sm">
-            ${raiseAmt.toLocaleString()}
-          </span>
-          <input
-            type="range"
-            min={minRaise}
-            max={maxRaise}
-            step={BB_AMOUNT}
-            value={raiseAmt}
-            onChange={(e) => setRaiseAmt(Number(e.target.value))}
-            className="flex-1 accent-purple-500 h-1.5"
-          />
-          <div className="flex gap-1 text-[10px]">
-            {[
-              { label: '½', amt: Math.max(minRaise, Math.floor(pot * 0.5 / 5) * 5) },
-              { label: 'Pot', amt: Math.min(maxRaise, Math.max(minRaise, Math.floor(pot / 5) * 5)) },
-            ].map(({ label, amt }) => (
-              <button
-                key={label}
-                className="rounded px-1.5 py-0.5 bg-white/10 border border-white/20 hover:bg-white/20"
-                onClick={() => setRaiseAmt(Math.min(maxRaise, Math.max(minRaise, amt)))}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className="flex gap-2">
-          <button
-            className={`${BTN} bg-black/30 border-white/20 hover:bg-white/10`}
-            onClick={() => setRaiseMode(false)}
-          >
-            Cancel
-          </button>
-          <button
-            className={`${BTN} bg-purple-900/60 border-purple-500 hover:border-purple-300`}
-            onClick={() => {
-              if (raiseAmt >= maxRaise) handleAction('allIn')
-              else handleAction('raise', raiseAmt)
-            }}
-          >
-            Raise to ${raiseAmt.toLocaleString()}
-          </button>
-        </div>
-      </motion.div>
-    )
-  }
-
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      className="flex gap-2 justify-center flex-wrap px-4"
-    >
-      <button
-        className={`${BTN} bg-black/40 border-white/20 hover:border-white/40`}
-        onClick={() => handleAction('fold')}
-      >
-        Fold
-      </button>
-      <button
-        className={`${BTN} bg-black/30 border-white/40 hover:border-white/70`}
-        onClick={() => handleAction(isCheck ? 'check' : 'call')}
-      >
-        {isCheck ? 'Check' : `Call $${callAmt.toLocaleString()}`}
-      </button>
-      {!isCheck && player.stack > callAmt && (
-        <button
-          className={`${BTN} bg-purple-900/50 border-purple-500/70 hover:border-purple-300`}
-          onClick={() => { setRaiseAmt(minRaise); setRaiseMode(true) }}
-        >
-          Raise
-        </button>
-      )}
-      <button
-        className={`${BTN} bg-red-900/50 border-red-500/70 hover:border-red-300`}
-        onClick={() => handleAction('allIn')}
-      >
-        All In ${player.stack.toLocaleString()}
-      </button>
-    </motion.div>
-  )
-}
-
-// ── Result overlay ────────────────────────────────────────────────────────
-
-function ResultOverlay({
-  results,
-  players,
-  onNext,
-  onCashOut,
-  humanStack,
-}: {
-  results: ShowdownResult[]
-  players: PokerPlayer[]
-  onNext: () => void
-  onCashOut: () => void
-  humanStack: number
-}) {
-  const humanWon = results.some((r) => r.winners.includes(HUMAN_SEAT))
-
-  return (
-    <motion.div
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      className="absolute inset-0 flex items-center justify-center rounded-2xl"
-      style={{ background: 'rgba(0,0,0,0.78)', backdropFilter: 'blur(6px)', zIndex: 20 }}
-    >
-      <motion.div
-        initial={{ scale: 0.88, y: 16 }}
-        animate={{ scale: 1, y: 0 }}
-        transition={{ type: 'spring', stiffness: 280, damping: 22 }}
-        className="flex flex-col items-center gap-4 rounded-2xl border p-7 mx-4"
-        style={{
-          background: 'rgba(0,0,0,0.88)',
-          borderColor: humanWon ? 'rgba(250,204,21,0.6)' : 'rgba(255,255,255,0.12)',
-          minWidth: 280,
-          maxWidth: 360,
-        }}
-      >
-        {humanWon && <span className="text-4xl">🏆</span>}
-
-        <div className="text-center space-y-2">
-          {results.map((r, i) => (
-            <div key={i}>
-              <p
-                className="text-base font-black"
-                style={{ color: r.winners.includes(HUMAN_SEAT) ? '#facc15' : 'var(--ui-text)' }}
-              >
-                {r.winners.map((s) => players[s].name).join(' & ')} wins ${r.amount.toLocaleString()}
-              </p>
-              <p className="text-xs opacity-50">{r.winnerHandName}</p>
-            </div>
-          ))}
-        </div>
-
-        {humanStack === 0 ? (
-          <div className="text-center">
-            <p className="text-red-400 text-sm font-semibold mb-3">No chips remaining</p>
-            <button
-              onClick={onCashOut}
-              className="rounded-lg px-6 py-2 text-sm font-bold border border-white/20 bg-white/10 hover:bg-white/20"
-            >
-              Leave Table
-            </button>
-          </div>
-        ) : (
-          <div className="flex gap-2">
-            <button
-              onClick={onCashOut}
-              className="rounded-lg px-4 py-2 text-sm font-bold border border-white/20 bg-white/10 hover:bg-white/20"
-            >
-              Cash Out ${humanStack.toLocaleString()}
-            </button>
-            <button
-              onClick={onNext}
-              className="rounded-lg px-4 py-2 text-sm font-bold border border-white/40 bg-white/20 hover:bg-white/30"
-            >
-              Next Hand →
-            </button>
-          </div>
-        )}
-      </motion.div>
-    </motion.div>
-  )
-}
-
-// ── Buy-in screen ─────────────────────────────────────────────────────────
-
-function BuyInScreen({ onBuyIn, balance }: { onBuyIn: () => void; balance: number }) {
-  const canBuyIn = balance >= BUY_IN
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 16 }}
-      animate={{ opacity: 1, y: 0 }}
-      className="flex flex-col items-center justify-center h-full gap-6 py-16"
-    >
-      <div className="text-center">
-        <h2 className="text-3xl font-black mb-1">Texas Hold'em</h2>
-        <p className="text-sm opacity-50">No-Limit · 5 Players · SB ${SB_AMOUNT} / BB ${BB_AMOUNT}</p>
-      </div>
-      <div className="rounded-2xl border border-white/15 p-6 flex flex-col items-center gap-4 w-72 bg-black/20">
-        <div className="text-center">
-          <p className="text-xs opacity-50 uppercase tracking-wider mb-1">Buy-in</p>
-          <p className="text-4xl font-black">${BUY_IN.toLocaleString()}</p>
-        </div>
-        <div className="text-center">
-          <p className="text-xs opacity-50 uppercase tracking-wider mb-1">Your wallet</p>
-          <p className={`text-xl font-bold ${canBuyIn ? 'text-emerald-300' : 'text-red-400'}`}>
-            {formatUSD(balance)}
-          </p>
-        </div>
-        <button
-          disabled={!canBuyIn}
-          onClick={onBuyIn}
-          className="w-full rounded-xl py-3 font-bold text-sm border border-white/30 bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed transition"
-        >
-          {canBuyIn ? 'Sit Down' : 'Insufficient Funds'}
-        </button>
-      </div>
-      <p className="text-xs opacity-30">Viper · Lucky Lou · The Nit · Bluffmaster</p>
-    </motion.div>
-  )
-}
-
-// ── Main component ────────────────────────────────────────────────────────
 
 export default function Poker() {
   const wallet = useWallet()
   const [theme, setTheme] = useState<ThemeKey>('neo')
   const [back, setBack] = useState<BackKey>('lattice')
-  const [handState, setHandState] = useState<HandState>(() => createInitialState(0))
+  const audio = useAudioSettings()
+
+  const [seated, setSeated] = useState(false)
+  const [hand, setHand] = useState<HandState>(() => createInitialState(0))
   const [results, setResults] = useState<ShowdownResult[]>([])
-  const [dealKey, setDealKey] = useState(0)
-  const [scale, setScale] = useState(1)
+  // Each seat's stack when the hand was dealt, for the result's money swing.
+  const [startStacks, setStartStacks] = useState<number[]>([])
+  // What each seat last did this street ("Check", "Raise to $200", …).
+  const [seatActions, setSeatActions] = useState<(string | undefined)[]>([])
 
-  // Responsive scale
-  useEffect(() => {
-    const update = () => setScale(Math.min(1, (window.innerWidth - 24) / TABLE_W))
-    update()
-    window.addEventListener('resize', update)
-    return () => window.removeEventListener('resize', update)
+  // The latest hand state for timers and handlers, so a bot move or street
+  // advance always builds on the current state rather than a stale closure.
+  const handRef = useRef(hand)
+  const commit = useCallback((next: HandState) => {
+    handRef.current = next
+    setHand(next)
   }, [])
 
-  // Clear new-card animation indices after animation fires
+  // Leaving the page while seated (e.g. the header's back link) cashes out
+  // the chips in front of you; anything already in the pot is forfeited, as
+  // if you'd folded.
+  const walletRef = useRef(wallet)
+  const seatedRef = useRef(seated)
   useEffect(() => {
-    if (!handState.newCommunityCardIndices.length) return
-    const t = setTimeout(
-      () => setHandState((p) => ({ ...p, newCommunityCardIndices: [] })),
-      500,
-    )
-    return () => clearTimeout(t)
-  }, [handState.newCommunityCardIndices])
-
-  // Bot turns — fast, 300–550ms
-  useEffect(() => {
-    const { phase, actingIndex, players } = handState
-    if (phase !== 'betting' || actingIndex === null || actingIndex === HUMAN_SEAT) return
-    const player = players[actingIndex]
-    if (!player || player.status !== 'active') return
-
-    const delay = 700 + Math.random() * 600
-    const t = setTimeout(() => {
-      try {
-        const action = decideBotAction(player, handState)
-        setHandState((prev) => applyAction(prev, action))
-      } catch {
-        // Safety: if bot logic errors, make it check/fold so the game never deadlocks
-        const fallback = canCheck(handState, player.seatIndex)
-          ? { seatIndex: player.seatIndex, type: 'check' as const, amount: 0 }
-          : { seatIndex: player.seatIndex, type: 'fold' as const, amount: 0 }
-        setHandState((prev) => applyAction(prev, fallback))
-      }
-    }, delay)
-    return () => clearTimeout(t)
-  }, [handState.actingIndex, handState.phase, handState.handNumber])
-
-  // Street advancement / showdown trigger
-  useEffect(() => {
-    const { phase, actingIndex, players, street } = handState
-    if (phase !== 'betting' || actingIndex !== null) return
-
-    const active = players.filter((p) => p.status === 'active')
-    const live = players.filter((p) => p.status === 'active' || p.status === 'allIn')
-
-    if (live.length <= 1 || active.length === 0) {
-      const t = setTimeout(() => {
-        const { state: s, results: r } = resolveShowdown(handState)
-        setHandState(s)
-        setResults(r)
-      }, 900)
-      return () => clearTimeout(t)
-    }
-
-    if (street === 'river') {
-      // Pause on river so players can see the board before result
-      const t = setTimeout(() => {
-        const { state: s, results: r } = resolveShowdown(handState)
-        setHandState(s)
-        setResults(r)
-      }, 1200)
-      return () => clearTimeout(t)
-    }
-
-    // Pause between streets so community cards are visible
-    const t = setTimeout(() => setHandState((p) => advanceStreet(p)), 900)
-    return () => clearTimeout(t)
-  }, [handState.actingIndex, handState.phase, handState.street])
-
-  const handleBuyIn = useCallback(() => {
-    wallet.adjust(-BUY_IN)
-    setHandState(createInitialState(BUY_IN))
-  }, [wallet])
-
-  const handleDeal = useCallback(() => {
-    setResults([])
-    setDealKey((k) => k + 1)
-    setHandState((p) => dealHand(p))
-  }, [])
-
-  const handleHumanAction = useCallback(
-    (type: HumanActionType, raiseAmount?: number) => {
-      setHandState((prev) => {
-        const player = prev.players[HUMAN_SEAT]
-        let amount = 0
-        if (type === 'call') amount = player.currentBet + getCallAmount(prev, HUMAN_SEAT)
-        else if (type === 'raise') amount = raiseAmount ?? getMinRaise(prev, HUMAN_SEAT)
-        else if (type === 'allIn') amount = player.stack + player.currentBet
-        return applyAction(prev, { seatIndex: HUMAN_SEAT, type, amount })
-      })
+    walletRef.current = wallet
+    seatedRef.current = seated
+  })
+  useEffect(
+    () => () => {
+      if (!seatedRef.current) return
+      const stack = handRef.current.players[HUMAN_SEAT].stack
+      if (stack > 0) walletRef.current.adjust(stack)
     },
     [],
   )
 
-  const handleNextHand = useCallback(() => {
+  // --- Hand flow -----------------------------------------------------------
+
+  const deal = useCallback(
+    (from: HandState) => {
+      setResults([])
+      setSeatActions([])
+      setStartStacks(from.players.map((p) => p.stack))
+      commit(dealHand(from))
+      playSfx('card_shuffle')
+      setTimeout(() => playSfx('card_deal'), 500)
+    },
+    [commit],
+  )
+
+  const act = useCallback(
+    (action: PlayerAction) => {
+      const prev = handRef.current
+      const label = describeAction(prev, action)
+      commit(applyAction(prev, action))
+      setSeatActions((a) => {
+        const next = [...a]
+        next[action.seatIndex] = label
+        return next
+      })
+      playSfx(
+        action.type === 'allIn'
+          ? 'chip_stack'
+          : action.type === 'call' || action.type === 'raise'
+            ? 'chip_place'
+            : 'button_click',
+      )
+    },
+    [commit],
+  )
+
+  // Bot turns: a short think, then the bot's move.
+  useEffect(() => {
+    const seat = hand.actingIndex
+    if (!seated || hand.phase !== 'betting' || seat === null || seat === HUMAN_SEAT) return
+    const t = setTimeout(
+      () => {
+        const cur = handRef.current
+        const p = cur.players[seat]
+        if (cur.phase !== 'betting' || cur.actingIndex !== seat || p.status !== 'active') return
+        let action: PlayerAction
+        try {
+          action = decideBotAction(p, cur)
+        } catch {
+          // Never let a bot error stall the table.
+          action = { seatIndex: seat, type: canCheck(cur, seat) ? 'check' : 'fold', amount: 0 }
+        }
+        act(action)
+      },
+      650 + Math.random() * 550,
+    )
+    return () => clearTimeout(t)
+  }, [seated, hand.phase, hand.actingIndex, hand.lastAction, hand.handNumber, act])
+
+  // Betting round over: deal the next street, or settle the hand. When an
+  // all-in leaves nobody able to bet, the engine skips betting and this runs
+  // the board out one street at a time.
+  useEffect(() => {
+    if (!seated || hand.phase !== 'betting' || hand.actingIndex !== null) return
+    const finish =
+      hand.players.filter(isLive).length <= 1 || hand.street === 'river'
+    const t = setTimeout(
+      () => {
+        const cur = handRef.current
+        if (cur.phase !== 'betting' || cur.actingIndex !== null) return
+        if (!finish) {
+          commit(advanceStreet(cur))
+          setSeatActions([])
+          playSfx('card_flip')
+          return
+        }
+        const { state: settled, results: res } = resolveShowdown(cur)
+        commit(settled)
+        setResults(res)
+        const delta =
+          settled.players[HUMAN_SEAT].stack -
+          (startStacks[HUMAN_SEAT] ?? settled.players[HUMAN_SEAT].stack)
+        const contested = cur.players.filter(isLive).length > 1
+        if (contested) playSfx('card_flip')
+        setTimeout(() => {
+          if (delta > 0) playSfx('win_jingle')
+          else if (delta < 0 && cur.players[HUMAN_SEAT].status !== 'folded')
+            playSfx('lose_sting')
+          playSfx('chip_slide')
+        }, 450)
+      },
+      finish ? 1100 : 900,
+    )
+    return () => clearTimeout(t)
+  }, [
+    seated,
+    hand.phase,
+    hand.actingIndex,
+    hand.street,
+    hand.handNumber,
+    hand.players,
+    startStacks,
+    commit,
+  ])
+
+  function sitDown() {
+    if (wallet.balance < BUY_IN) return
+    wallet.adjust(-BUY_IN)
+    setSeated(true)
+    deal(createInitialState(BUY_IN))
+  }
+
+  function nextHand() {
+    playSfx('button_click')
+    deal(prepareNextHand(handRef.current))
+  }
+
+  function cashOut() {
+    const stack = handRef.current.players[HUMAN_SEAT].stack
+    if (stack > 0) {
+      wallet.adjust(stack)
+      playSfx('chip_slide')
+    } else playSfx('button_click')
+    setSeated(false)
     setResults([])
-    setHandState((p) => prepareNextHand(p))
-  }, [])
+    setSeatActions([])
+    commit(createInitialState(0))
+  }
 
-  const handleCashOut = useCallback(() => {
-    const stack = handState.players[HUMAN_SEAT].stack
-    if (stack > 0) wallet.adjust(stack)
-    setHandState(createInitialState(0))
-    setResults([])
-  }, [handState.players, wallet])
+  // Bust out, then buy straight back in at the same table.
+  function rebuy() {
+    if (wallet.balance < BUY_IN) return
+    wallet.adjust(-BUY_IN)
+    const cur = handRef.current
+    deal(
+      prepareNextHand({
+        ...cur,
+        players: cur.players.map((p) =>
+          p.seatIndex === HUMAN_SEAT ? { ...p, stack: BUY_IN } : p,
+        ),
+      }),
+    )
+  }
 
-  const { phase, actingIndex, players, communityCards, pots, street, newCommunityCardIndices } = handState
-  const humanPlayer = players[HUMAN_SEAT]
-  const hasBoughtIn = humanPlayer.stack > 0 || phase !== 'idle'
-  const isHumanTurn = phase === 'betting' && actingIndex === HUMAN_SEAT
-  const showResult = phase === 'result' && results.length > 0
+  function onHumanAction(type: HumanActionType, raiseTo?: number) {
+    const cur = handRef.current
+    if (cur.phase !== 'betting' || cur.actingIndex !== HUMAN_SEAT) return
+    const p = cur.players[HUMAN_SEAT]
+    let amount = 0
+    if (type === 'call') amount = p.currentBet + getCallAmount(cur, HUMAN_SEAT)
+    else if (type === 'raise') amount = raiseTo ?? getMinRaise(cur, HUMAN_SEAT)
+    else if (type === 'allIn') amount = p.stack + p.currentBet
+    act({ seatIndex: HUMAN_SEAT, type, amount })
+  }
 
-  const shellStyle: CSSVars = { '--card-w': '4rem' }
+  // --- Shared chrome ---------------------------------------------------------
 
-  return (
-    <div
-      className={`${THEMES[theme].className} min-h-screen flex flex-col text-[color:var(--ui-text)]`}
-      style={{
-        ...shellStyle,
-        background: 'radial-gradient(ellipse at 50% 30%, var(--table-felt-2), #050508 70%)',
-      }}
-    >
-      <PokerHeader
-        theme={theme}
-        setTheme={setTheme}
-        back={back}
-        setBack={setBack}
-        balance={wallet.balance}
-      />
+  const themeOptions = THEME_KEYS.map((k) => [k, THEMES[k].label] as [ThemeKey, string])
+  const backOptions = BACK_KEYS.map((k) => [k, BACKS[k].label] as [BackKey, string])
+  const header = (
+    <Header
+      title="Texas Hold'em"
+      theme={theme}
+      setTheme={setTheme}
+      back={back}
+      setBack={setBack}
+      themeOptions={themeOptions}
+      backOptions={backOptions}
+      balance={wallet.balance}
+      {...audio}
+    />
+  )
+  const shellClass = THEMES[theme].className
 
-      <div className="flex-1 flex flex-col items-center justify-center py-4 px-3 overflow-hidden">
-        {!hasBoughtIn ? (
-          <div style={{ width: '100%', maxWidth: 380 }}>
-            <BuyInScreen onBuyIn={handleBuyIn} balance={wallet.balance} />
-          </div>
-        ) : (
-          <>
-            {/* Scaled table */}
-            <div
+  // --- Buy-in screen -------------------------------------------------------
+
+  if (!seated) {
+    const canBuyIn = wallet.balance >= BUY_IN
+    return (
+      <GameShell themeClass={shellClass} header={header}>
+        <AmbientGlow />
+        <div className="p-4">
+          <motion.div
+            initial={{ opacity: 0, y: 24 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.45, ease: 'easeOut' }}
+            className="relative mx-auto mt-6 w-full max-w-2xl rounded-(--hud-radius) border border-white/10 bg-black/35 p-6 shadow-2xl shadow-black/30 backdrop-blur"
+          >
+            <div className="flex items-center gap-3">
+              <div
+                className="flex h-16 w-16 shrink-0 items-center justify-center rounded-(--hud-radius) bg-black/20 text-4xl ring-1 ring-white/10"
+                style={{ color: 'var(--hud-accent)' }}
+              >
+                ♠
+              </div>
+              <div className="flex flex-col">
+                <h2 className="font-display text-2xl font-semibold tracking-tight [.theme-neo_&]:text-lg [.theme-neo_&]:uppercase">
+                  Take a seat
+                </h2>
+                <p className="mt-1 text-sm leading-tight opacity-70">
+                  No-limit Texas Hold'em against four bots — Viper, Lucky Lou,
+                  The Nit and Bluffmaster. Buy in from your wallet and cash out
+                  whatever's in front of you after any hand.
+                </p>
+              </div>
+            </div>
+
+            {/* How-to-play primer */}
+            <div className="mt-5 rounded-(--hud-radius-sm) bg-white/5 p-4 ring-1 ring-white/10">
+              <h3 className="hud-label text-sm font-semibold uppercase tracking-wide opacity-80">
+                How to play
+              </h3>
+              <p className="mt-1 text-sm leading-snug opacity-70">
+                You get two private cards; five shared cards come out over the{' '}
+                <b>flop</b>, <b>turn</b> and <b>river</b>. Make the best
+                five-card hand from any seven, or make everyone else{' '}
+                <b>fold</b>. Each street you can <b>check</b>, <b>call</b>,{' '}
+                <b>bet / raise</b> or go <b>all in</b>.
+              </p>
+            </div>
+
+            {/* Table stakes */}
+            <div className="mt-5 grid grid-cols-3 gap-3">
+              {(
+                [
+                  ['Buy-in', formatUSD(BUY_IN)],
+                  ['Blinds', `${formatUSD(SB_AMOUNT)} / ${formatUSD(BB_AMOUNT)}`],
+                  ['Players', '5'],
+                ] as const
+              ).map(([label, value]) => (
+                <div
+                  key={label}
+                  className="rounded-(--hud-radius-sm) bg-white/5 p-3 text-center ring-2 ring-white/15"
+                >
+                  <div className="hud-label text-[11px] uppercase tracking-wide opacity-60">
+                    {label}
+                  </div>
+                  <div className="mt-0.5 text-lg font-bold tabular-nums">{value}</div>
+                </div>
+              ))}
+            </div>
+
+            <button
+              onClick={sitDown}
+              disabled={!canBuyIn}
+              className="hud-btn mt-6 flex w-full items-center justify-center gap-1.5 rounded-(--hud-radius-sm) px-5 py-3 text-sm font-bold shadow-lg transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:brightness-100"
               style={{
-                width: TABLE_W,
-                height: TABLE_H,
-                transform: `scale(${scale})`,
-                transformOrigin: 'top center',
-                position: 'relative',
-                flexShrink: 0,
+                background: 'linear-gradient(to bottom, var(--hud-accent), var(--hud-accent-2))',
+                color: 'var(--hud-accent-ink)',
               }}
             >
-              <TableFelt />
-              <TableCenter
-                street={street}
-                phase={phase}
-                pots={pots}
-                communityCards={communityCards}
-                newIndices={newCommunityCardIndices}
-                back={back}
-              />
-
-              {/* Bet chips */}
-              <AnimatePresence>
-                {players.map((p) =>
-                  p.currentBet > 0 ? (
-                    <BetChip key={`chip-${p.seatIndex}`} amount={p.currentBet} seatIndex={p.seatIndex} />
-                  ) : null,
-                )}
-              </AnimatePresence>
-
-              {/* Seats */}
-              {players.map((p) => (
-                <PlayerSeat
-                  key={`${dealKey}-${p.seatIndex}`}
-                  player={p}
-                  actingIndex={actingIndex}
-                  phase={phase}
-                  back={back}
-                  dealKey={dealKey}
-                />
-              ))}
-
-              {showResult && (
-                <ResultOverlay
-                  results={results}
-                  players={players}
-                  onNext={handleNextHand}
-                  onCashOut={handleCashOut}
-                  humanStack={humanPlayer.stack}
-                />
+              {canBuyIn ? (
+                <>
+                  Sit down · buy in {formatUSD(BUY_IN)} <LuArrowRight className="h-4 w-4" />
+                </>
+              ) : (
+                `You need ${formatUSD(BUY_IN)} to sit down`
               )}
-            </div>
+            </button>
 
-            {/* Action area */}
-            <div
-              className="flex flex-col items-center gap-3 mt-3 w-full"
-              style={{ maxWidth: TABLE_W * scale }}
-            >
-              <AnimatePresence mode="wait">
-                {phase === 'idle' && (
-                  <motion.button
-                    key="deal"
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 6 }}
-                    onClick={handleDeal}
-                    className="rounded-xl px-12 py-3 font-bold border border-white/30 bg-white/10 hover:bg-white/20 transition text-base"
-                  >
-                    Deal Hand {handState.handNumber > 0 ? `#${handState.handNumber + 1}` : ''}
-                  </motion.button>
-                )}
+            <p className="mt-5 text-sm opacity-70">
+              Your balance:{' '}
+              <b
+                style={{
+                  color: `color-mix(in srgb, ${
+                    wallet.balance < 0 ? 'var(--hud-negative)' : 'var(--hud-positive)'
+                  } 65%, white)`,
+                }}
+              >
+                {formatUSD(wallet.balance)}
+              </b>
+            </p>
+            {!canBuyIn && (
+              <button
+                onClick={() => wallet.reset()}
+                className="mt-2 rounded-lg bg-white/10 px-3 py-1.5 text-xs font-medium transition hover:bg-white/20"
+              >
+                Reset wallet to {formatUSD(1000)}
+              </button>
+            )}
+          </motion.div>
+        </div>
+      </GameShell>
+    )
+  }
 
-                {isHumanTurn && (
-                  <motion.div key="action" className="w-full" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-                    <ActionPanel
-                      state={handState}
-                      onAction={(type, amount) => handleHumanAction(type, amount)}
-                    />
-                  </motion.div>
-                )}
+  // --- At the table ----------------------------------------------------------
 
-                {phase === 'betting' && actingIndex !== null && actingIndex !== HUMAN_SEAT && (
-                  <motion.p
-                    key="bot-thinking"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    className="text-xs opacity-40"
-                  >
-                    {players[actingIndex]?.name} is deciding…
-                  </motion.p>
-                )}
-              </AnimatePresence>
+  const { phase, players, communityCards, actingIndex, street } = hand
+  const me = players[HUMAN_SEAT]
+  const done = phase === 'result'
+  const isMyTurn = phase === 'betting' && actingIndex === HUMAN_SEAT
+  const live = players.filter(isLive)
+  const activeCount = players.filter((p) => p.status === 'active').length
+  const pot = totalPot(hand.pots)
 
-              {phase !== 'idle' && phase !== 'result' && (
-                <button
-                  className="text-[11px] opacity-30 hover:opacity-60 transition underline"
-                  onClick={handleCashOut}
-                >
-                  Leave table · cash out ${humanPlayer.stack.toLocaleString()}
-                </button>
-              )}
-            </div>
-          </>
+  // Hands are tabled at a contested showdown, or as soon as an all-in leaves
+  // nobody able to bet (the board then just runs out).
+  const contested = done
+    ? players.filter((p) => p.status !== 'folded' && p.status !== 'sitting-out').length > 1
+    : false
+  const runout = phase === 'betting' && actingIndex === null && activeCount < 2 && live.length > 1
+  const revealCards = contested || runout
+
+  const deltas = done ? players.map((p, i) => p.stack - (startStacks[i] ?? p.stack)) : undefined
+  const winners = [...new Set(results.flatMap((r) => r.winners))]
+  const handNames = contested
+    ? players.map((p) => (p.status === 'folded' ? undefined : handNameFor(p, communityCards)))
+    : undefined
+
+  // Who the human is facing, for the action sheet's status line.
+  const raiser = hand.lastRaiserIndex
+  const facing =
+    isMyTurn &&
+    hand.currentBet > 0 &&
+    raiser !== null &&
+    raiser !== HUMAN_SEAT &&
+    seatActions[raiser]
+      ? `${players[raiser].name}: ${seatActions[raiser]}`
+      : undefined
+
+  // What the table is waiting on, for the slim bar under the felt.
+  const waitingText =
+    actingIndex !== null
+      ? `${players[actingIndex].name} is thinking…`
+      : live.length <= 1
+        ? 'Hand over…'
+        : runout
+          ? `All in — running out the ${NEXT_STREET[street]}…`
+          : street === 'river'
+            ? 'Showdown…'
+            : `Dealing the ${NEXT_STREET[street]}…`
+  const myState =
+    me.status === 'folded' ? 'You folded' : me.status === 'allIn' ? "You're all in" : null
+
+  const busted = done && me.stack === 0
+  const controls = busted ? (
+    <div className="mt-1 flex flex-col items-center gap-2">
+      <span className="text-sm font-semibold" style={{ color: 'var(--hud-negative)' }}>
+        You're out of chips
+      </span>
+      <div className="flex gap-2">
+        <button
+          onClick={cashOut}
+          className="hud-btn flex items-center gap-1.5 rounded-(--hud-radius-sm) bg-white/10 px-4 py-2 text-sm font-bold ring-1 ring-white/20 transition hover:bg-white/20"
+        >
+          <LuLogOut className="h-4 w-4" /> Leave table
+        </button>
+        {wallet.balance >= BUY_IN && (
+          <button
+            onClick={rebuy}
+            style={{
+              background: 'linear-gradient(to bottom, var(--hud-accent), var(--hud-accent-2))',
+              color: 'var(--hud-accent-ink)',
+            }}
+            className="hud-btn flex items-center gap-1.5 rounded-(--hud-radius-sm) px-4 py-2 text-sm font-bold shadow-lg transition hover:brightness-110"
+          >
+            Rebuy {formatUSD(BUY_IN)} <LuArrowRight className="h-4 w-4" />
+          </button>
         )}
       </div>
+    </div>
+  ) : (
+    <div
+      className="mt-1 flex gap-2"
+      style={{ animation: 'popIn 0.3s cubic-bezier(0.34, 1.56, 0.64, 1) 1.1s both' }}
+    >
+      <button
+        onClick={cashOut}
+        className="hud-btn flex items-center gap-1.5 rounded-(--hud-radius-sm) bg-white/10 px-4 py-2 text-sm font-bold ring-1 ring-white/20 transition hover:bg-white/20"
+      >
+        <LuLogOut className="h-4 w-4" /> Cash out {formatUSD(me.stack)}
+      </button>
+      <button
+        onClick={nextHand}
+        style={{
+          background: 'linear-gradient(to bottom, var(--hud-accent), var(--hud-accent-2))',
+          color: 'var(--hud-accent-ink)',
+        }}
+        className="hud-btn flex items-center gap-1.5 rounded-(--hud-radius-sm) px-4 py-2 text-sm font-bold shadow-lg transition hover:brightness-110"
+      >
+        Next hand <LuArrowRight className="h-4 w-4" />
+      </button>
+    </div>
+  )
+
+  return (
+    <GameShell themeClass={shellClass} header={header}>
+      <div className={`flex flex-1 flex-col gap-4 p-4 sm:p-6 ${done ? '' : 'pb-16 sm:pb-16'}`}>
+        <HoldemTable
+          hand={hand}
+          back={back}
+          humanSeat={HUMAN_SEAT}
+          seatActions={seatActions}
+          deltas={deltas}
+          winners={winners}
+          revealCards={revealCards}
+          handNames={handNames}
+          summary={done ? summarize(results, players, contested) : undefined}
+          controls={controls}
+          sheetOpen={isMyTurn}
+        />
+      </div>
+
+      {isMyTurn ? (
+        <div className="fixed inset-x-0 bottom-0 z-30 flex justify-center px-2 pb-2 sm:px-4 sm:pb-4">
+          <ActionPanel
+            key={`${hand.handNumber}-${street}-${hand.currentBet}`}
+            holeCards={me.holeCards}
+            board={communityCards}
+            handName={handNameFor(me, communityCards)}
+            stack={me.stack}
+            pot={pot}
+            toCall={getCallAmount(hand, HUMAN_SEAT)}
+            tableBet={hand.currentBet}
+            minRaise={getMinRaise(hand, HUMAN_SEAT)}
+            maxRaise={me.stack + me.currentBet}
+            facing={facing}
+            onAction={onHumanAction}
+            themeClass={shellClass}
+          />
+        </div>
+      ) : !done ? (
+        <div
+          className="fixed inset-x-0 bottom-0 z-30 mx-auto flex w-full max-w-3xl items-center justify-between gap-3 rounded-t-(--hud-radius) border-t border-white/15 px-4 py-3 text-sm font-semibold shadow-2xl backdrop-blur"
+          style={{ backgroundColor: 'color-mix(in srgb, var(--table-felt-2) 92%, black)' }}
+        >
+          <span className="truncate">
+            {myState && <span className="opacity-60">{myState} · </span>}
+            {waitingText}
+          </span>
+          <span className="flex shrink-0 items-center gap-2">
+            <span className="hud-label text-xs font-normal opacity-60">Stack</span>
+            <b className="tabular-nums">{formatUSD(me.stack)}</b>
+            <RulesMenu themeClass={shellClass} />
+          </span>
+        </div>
+      ) : null}
+    </GameShell>
+  )
+}
+
+// Soft ambient glows matching the home page; neutral tints so they sit well on
+// any felt theme. Under the neo theme a faint blueprint grid + grain replace
+// the casino mood lighting.
+function AmbientGlow() {
+  return (
+    <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
+      <div className="absolute -top-40 left-1/2 h-[30rem] w-[50rem] -translate-x-1/2 rounded-full bg-white/[0.06] blur-3xl" />
+      <div className="absolute -bottom-48 -right-32 h-[24rem] w-[34rem] rounded-full bg-amber-400/[0.06] blur-3xl [.theme-neo_&]:hidden" />
+      <div
+        className="neo-only absolute inset-0 opacity-40"
+        style={{
+          backgroundImage:
+            'linear-gradient(to right, #3a322a33 1px, transparent 1px), linear-gradient(to bottom, #3a322a33 1px, transparent 1px)',
+          backgroundSize: '84px 84px',
+        }}
+      />
+      <div className="neo-only neo-grain absolute inset-0" />
     </div>
   )
 }
