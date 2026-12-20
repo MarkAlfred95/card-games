@@ -212,6 +212,49 @@ Suggested Taglish alternates (extra variants for the random pool):
 
 ---
 
+## Tongits — additional voice lines
+
+Cues for the Tongits game (`src/pages/Tongits.tsx`). Same persona, format, and
+folder (`src/assets/voice_lines/`) as above. Tongits is a 3-player, 6-round
+rummy where the dealer rotates every round, so it reuses the shared pool —
+`welcome`, `matchStart`/`dealing`/`finalGame`, round win/loss/push, match
+results, wallet, and division lines all fire as-is. Only the cues below are
+new. **These need wiring to fire:** add each key to `VOICE_CUES` in
+`src/voice.ts` and a matching `speak()`/`speakAfter()` call at the event in
+`Tongits.tsx` (missing files are skipped silently, so they can be recorded in
+any order).
+
+| File | Trigger | Line |
+|---|---|---|
+| `tongits_welcome.mp3` | Entering the Tongits setup screen | "Welcome to Tongits! Empty your hand before anyone else." |
+| `tongits_match_start.mp3` | Seat chosen, match begins (pools with `match_start_a`) | "Sets, runs, and sapaw — first to zero wins. Let's deal!" |
+| `your_turn_draw_a.mp3` | Draw phase opens on your turn | "Your turn — pull from the stock, or grab that discard." |
+| `your_turn_draw_b.mp3` | (variant) | "Draw a card to start your turn." |
+| `take_discard.mp3` | Player takes the top discard into a meld | "Snagging the discard — nice pickup." |
+| `meld_laid_a.mp3` | Player lays a set or run | "Meld's on the table." |
+| `meld_laid_b.mp3` | (variant) | "There it is — points off your hand." |
+| `sapaw_a.mp3` | Player sapaws an exposed meld | "Sapaw! Piling it on." |
+| `sapaw_b.mp3` | (variant) | "Adding to the pile — good eye." |
+| `low_deadwood.mp3` | Player's deadwood drops near zero (suggest ≤5) | "Almost empty — one clean turn and it's yours." |
+| `tongits_win.mp3` | Player empties their hand (TONGITS!) | "TONGITS! Hand's empty — that's the whole pot!" |
+| `tongits_opponent.mp3` | An opponent hits Tongits | "Tongits at the table — they cleared out first. Ouch." |
+| `call_draw_self.mp3` | Player calls a Draw | "Calling it — lowest count takes the round." |
+| `bot_calls_draw.mp3` | A bot calls a Draw against you | "Somebody's calling a Draw. Fight, or fold?" |
+| `fight.mp3` | Player chooses to fight the Draw | "You're fighting it — count 'em up!" |
+| `fold.mp3` | Player folds the Draw | "Folding — just the base stake at risk." |
+| `burned.mp3` | Player loses with no exposed meld (burned) | "Burned — no melds down, so that loss pays double." |
+| `stockout.mp3` | Stock runs empty, lowest count wins | "Stock's gone — lowest hand takes it on the count." |
+
+Suggested Taglish alternates (extra variants for the random pool):
+
+| File | Replaces | Line |
+|---|---|---|
+| `tg_tongits_win.mp3` | tongits win variant | "Tongits! Ubos na ang baraha — panalo ka!" |
+| `tg_sapaw.mp3` | sapaw variant | "Sapaw! Dagdag pa diyan!" |
+| `tg_burned.mp3` | burned variant | "Sunog! Walang bukas na meld — doble ang talo." |
+
+---
+
 ## Priority order (if recording in passes)
 
 1. **Core loop** — dealing, bet placed, scoring, round win/loss variants,
